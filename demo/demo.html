@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NetSim demo</title>
+<style>
+  body { font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+         margin: 0 auto; max-width: 720px; padding: 24px; color: #1f2430; background: #f6f7f9; }
+  h1 { font-size: 20px; } h2 { font-size: 15px; margin-top: 28px; }
+  .card { background: #fff; border: 1px solid #e3e6ec; border-radius: 10px; padding: 16px; margin: 12px 0; }
+  button { font: inherit; padding: 6px 14px; border-radius: 7px; border: 1px solid #c8cdd8;
+           background: #fff; cursor: pointer; }
+  button:hover { background: #f0f2f6; }
+  table { border-collapse: collapse; margin-top: 10px; font-variant-numeric: tabular-nums; }
+  td, th { padding: 3px 14px 3px 0; text-align: left; }
+  th { color: #6a7386; font-weight: 500; font-size: 12px; }
+  video { width: 320px; border-radius: 8px; background: #000; display: block; margin-top: 10px; }
+  .muted { color: #6a7386; font-size: 13px; }
+  #httpOut { margin-left: 12px; font-variant-numeric: tabular-nums; }
+  .toggles { display: flex; gap: 18px; align-items: center; margin: 10px 0; }
+  .toggles label { display: flex; gap: 6px; align-items: center; cursor: pointer; }
+</style>
+</head>
+<body>
+<h1>NetSim demo</h1>
+<p class="muted">Use the panel in the bottom-right corner (requires the NetSim Bridge extension).
+Latency/throughput affect the HTTP test below; packet loss / queue / reorder affect only the WebRTC loopback.</p>
+
+<div class="card">
+  <h2 style="margin-top:0">HTTP latency / throughput</h2>
+  <button id="httpBtn">Run 5 fetches</button><span id="httpOut"></span>
+  <p class="muted">Fetches this page with a cache-buster and reports per-request time.
+  Drag the latency slider up and re-run to see it bite.</p>
+</div>
+
+<div class="card">
+  <h2 style="margin-top:0">WebRTC loopback (packet loss verification)</h2>
+  <div class="toggles">
+    <label><input type="checkbox" id="ckNack" checked> NACK / RTX retransmission</label>
+    <label><input type="checkbox" id="ckFec" checked> FEC (red / ulpfec)</label>
+  </div>
+  <button id="rtcBtn">Start loopback call</button>
+  <video id="rtcVideo" autoplay muted playsinline></video>
+  <table id="rtcStats" hidden>
+    <tr><th>Packets received</th><td id="stRecv">–</td></tr>
+    <tr><th>Packets lost</th><td id="stLost">–</td></tr>
+    <tr><th>Loss</th><td id="stLossPct">–</td></tr>
+    <tr><th>NACKs sent</th><td id="stNack">–</td></tr>
+    <tr><th>Retransmitted recv</th><td id="stRtx">–</td></tr>
+    <tr><th>FEC packets recv</th><td id="stFec">–</td></tr>
+    <tr><th>PLIs sent</th><td id="stPli">–</td></tr>
+    <tr><th>Freezes</th><td id="stFreeze">–</td></tr>
+    <tr><th>Jitter</th><td id="stJitter">–</td></tr>
+    <tr><th>Decoded FPS</th><td id="stFps">–</td></tr>
+  </table>
+  <p class="muted">A canvas animation is sent through a local RTCPeerConnection pair.
+  Set packet loss to 10–20% and watch the counters. With recovery ON, "Packets lost"
+  stays low while "NACKs" / "Retransmitted" climb — that's repair working. Turn the
+  recovery toggles OFF to see raw loss: "Packets lost" climbs and the video corrupts
+  until a PLI-triggered keyframe. (Toggling restarts the call and resets the counters —
+  recovery is negotiated at call setup and can't be re-added to a live call.) Chrome only applies packet
+  emulation to sockets created <em>after</em> conditions are set — this page
+  ICE-restarts the call whenever you move a slider (via the panel's
+  <code>netsim:applied</code> event), so changes take effect live.</p>
+</div>
+
+<script src="../panel/netsim-panel.js"></script>
+<script>
+// ---- HTTP test ----
+document.getElementById('httpBtn').addEventListener('click', async () => {
+  const out = document.getElementById('httpOut');
+  out.textContent = 'running…';
+  const times = [];
+  for (let i = 0; i < 5; i++) {
+    const t0 = performance.now();
+    await fetch(location.pathname + '?bust=' + Math.random(), { cache: 'no-store' });
+    times.push(Math.round(performance.now() - t0));
+  }
+  const avg = Math.round(times.reduce((a, b) => a + b, 0) / times.length);
+  out.textContent = times.join(' ms, ') + ' ms — avg ' + avg + ' ms';
+});
+
+// ---- WebRTC loopback ----
+let call = null; // { pc1, pc2, negotiating, queued }
+
+// Loss-recovery mechanisms are not runtime-togglable in the browser; they are
+// negotiated in SDP. Filtering the offer we hand to the answerer is enough:
+// the answer can only contain what was offered, so both sides end up without
+// the removed mechanisms. We keep "nack pli" (keyframe requests) even with
+// retransmission off, or video would never recover after loss.
+function mungeRecovery(sdp) {
+  const nack = document.getElementById('ckNack').checked;
+  const fec = document.getElementById('ckFec').checked;
+  if (nack && fec) return sdp;
+  let lines = sdp.split('\r\n');
+  const removePts = new Set();
+  for (const l of lines) {
+    const m = l.match(/^a=rtpmap:(\d+) ([\w-]+)\//);
+    if (!m) continue;
+    const codec = m[2].toLowerCase();
+    if (!fec && (codec === 'red' || codec === 'ulpfec' || codec === 'flexfec-03')) removePts.add(m[1]);
+    if (!nack && codec === 'rtx') removePts.add(m[1]);
+  }
+  lines = lines.filter((l) => {
+    if (!nack && /^a=rtcp-fb:(\d+|\*) nack$/.test(l)) return false; // plain nack only, keep "nack pli"
+    for (const pt of removePts) {
+      if (l.startsWith('a=rtpmap:' + pt + ' ') || l.startsWith('a=fmtp:' + pt + ' ') ||
+          l.startsWith('a=rtcp-fb:' + pt + ' ')) return false;
+    }
+    return true;
+  });
+  lines = lines.map((l) => {
+    if (!l.startsWith('m=video ')) return l;
+    const parts = l.split(' ');
+    return parts.slice(0, 3).concat(parts.slice(3).filter((pt) => !removePts.has(pt))).join(' ');
+  });
+  return lines.join('\r\n');
+}
+
+// Renegotiate the loopback. iceRestart allocates fresh sockets, which is what
+// makes Chrome's packet emulation pick up newly applied conditions mid-call.
+async function negotiate(opts = {}) {
+  if (!call) return;
+  if (call.negotiating) { call.queued = true; return; }
+  call.negotiating = true;
+  try {
+    do {
+      call.queued = false;
+      const offer = await call.pc1.createOffer({ iceRestart: !!opts.iceRestart });
+      await call.pc1.setLocalDescription(offer);
+      await call.pc2.setRemoteDescription({ type: 'offer', sdp: mungeRecovery(offer.sdp) });
+      const answer = await call.pc2.createAnswer();
+      await call.pc2.setLocalDescription(answer);
+      await call.pc1.setRemoteDescription(answer);
+    } while (call.queued);
+  } finally {
+    call.negotiating = false;
+  }
+}
+
+window.addEventListener('netsim:applied', () => negotiate({ iceRestart: true }));
+window.addEventListener('netsim:reset', () => negotiate({ iceRestart: true }));
+
+// Recovery can be REMOVED mid-call by renegotiating, but not restored: once a
+// transceiver's negotiated state narrows, Chrome builds later answers from the
+// narrowed state (verified: re-offered "nack" never comes back in the answer).
+// So recovery toggles restart the call with fresh PCs — deterministic, and
+// matches reality: recovery mechanisms are negotiated at call setup.
+async function restartCall() {
+  if (!call) return;
+  hangUp();
+  await startCall();
+}
+document.getElementById('ckNack').addEventListener('change', restartCall);
+document.getElementById('ckFec').addEventListener('change', restartCall);
+
+let canvasStream = null;
+function ensureCanvasStream() {
+  if (canvasStream) return canvasStream;
+  const canvas = document.createElement('canvas');
+  canvas.width = 640; canvas.height = 360;
+  const ctx = canvas.getContext('2d');
+  // captureStream(0) + requestFrame(): explicit capture keeps frames flowing
+  // even when the tab is hidden (rAF pauses and compositing stops there, which
+  // would silently produce zero RTP and empty stats). Background tabs still
+  // throttle timers to ~1 Hz, so keep the tab visible for full-rate results.
+  canvasStream = canvas.captureStream(0);
+  const track = canvasStream.getVideoTracks()[0];
+  let t = 0;
+  setInterval(() => {
+    t++;
+    ctx.fillStyle = '#10131a'; ctx.fillRect(0, 0, 640, 360);
+    ctx.fillStyle = '#60a5fa';
+    ctx.fillRect(320 + Math.sin(t / 20) * 260 - 30, 150, 60, 60);
+    ctx.fillStyle = '#fff'; ctx.font = '28px monospace';
+    ctx.fillText(new Date().toISOString().slice(11, 23), 20, 40);
+    track.requestFrame();
+  }, 50);
+  return canvasStream;
+}
+
+function hangUp() {
+  if (!call) return;
+  clearInterval(call.statsTimer);
+  call.pc1.close();
+  call.pc2.close();
+  call = null;
+}
+
+async function startCall() {
+  const stream = ensureCanvasStream();
+  const pc1 = new RTCPeerConnection();
+  const pc2 = new RTCPeerConnection();
+  pc1.onicecandidate = e => e.candidate && pc2.addIceCandidate(e.candidate);
+  pc2.onicecandidate = e => e.candidate && pc1.addIceCandidate(e.candidate);
+  pc2.ontrack = e => { document.getElementById('rtcVideo').srcObject = e.streams[0]; };
+  stream.getTracks().forEach(tr => pc1.addTrack(tr, stream));
+  call = { pc1, pc2, negotiating: false, queued: false, statsTimer: 0 };
+  await negotiate();
+
+  document.getElementById('rtcStats').hidden = false;
+  call.statsTimer = setInterval(async () => {
+    const stats = await pc2.getStats();
+    stats.forEach(r => {
+      if (r.type === 'inbound-rtp' && r.kind === 'video') {
+        const recv = r.packetsReceived || 0, lost = r.packetsLost || 0;
+        document.getElementById('stRecv').textContent = recv;
+        document.getElementById('stLost').textContent = lost;
+        document.getElementById('stLossPct').textContent =
+          (recv + lost) ? (100 * lost / (recv + lost)).toFixed(1) + ' %' : '–';
+        document.getElementById('stNack').textContent = r.nackCount ?? '–';
+        document.getElementById('stRtx').textContent = r.retransmittedPacketsReceived ?? '–';
+        document.getElementById('stFec').textContent = r.fecPacketsReceived ?? '–';
+        document.getElementById('stPli').textContent = r.pliCount ?? '–';
+        document.getElementById('stFreeze').textContent = r.freezeCount ?? '–';
+        document.getElementById('stJitter').textContent =
+          r.jitter != null ? (r.jitter * 1000).toFixed(1) + ' ms' : '–';
+        document.getElementById('stFps').textContent = r.framesPerSecond ?? '–';
+      }
+    });
+  }, 1000);
+}
+
+document.getElementById('rtcBtn').addEventListener('click', async function () {
+  if (call) return;
+  this.disabled = true;
+  await startCall();
+});
+</script>
+</body>
+</html>

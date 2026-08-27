@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "NetSim Bridge",
+  "version": "1.0.0",
+  "description": "Dev-only bridge: applies network throttling (latency, throughput, WebRTC packet loss/reorder) to the current tab via the Chrome DevTools Protocol, controlled from an in-page slider panel.",
+  "permissions": ["debugger"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": false
+    }
+  ]
+}
